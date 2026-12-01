@@ -1,21 +1,22 @@
 """Update a shared manager installation on each execution host."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 import json
+import re
 import shlex
 import subprocess
 
-from .cluster import call, load_sites, manager_key, shell_path, deploy
+from .cluster import SSH_COMMAND, call, deploy, load_sites, manager_key, shared_ssh, shell_path
 from .errors import ExpectedError
 from .files import digest, locked, read_json, write_json
 from .provenance import scripts_identity, source_hash, source_identity
 from .runner import PACKAGE_ROOT
 
 
-SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-       "-o", "ControlPath=none", "-o", "ControlMaster=no"]
+SSH = (*SSH_COMMAND, "-o", "ControlPath=none", "-o", "ControlMaster=no")
 
 
 def deployment_error(error):
@@ -43,7 +44,7 @@ def deployment_expectation(*, source_sha256=None):
             "source": source_sha256 or source_hash(PACKAGE_ROOT.parent / "MTS2D"), "campaigns": campaigns}
 
 
-def check_deployment(profiles, expected):
+def check_deployment(profiles, expected, *, ssh=SSH):
     """Read manager bytes, installed source record and campaign metadata over SSH."""
     script = r'''import hashlib,json,sys
 from pathlib import Path
@@ -84,7 +85,7 @@ print("MTS_DEPLOYMENT\t"+json.dumps(result))
             options = {"directory": site.directory, "manager_directory": site.manager_directory,
                        "module": module, "source": site.source, "executable": site.executable, "expected": expected}
             command = site.setup + "\n" + shlex.join([site.python, "-c", script, json.dumps(options)])
-            response = subprocess.run([*SSH, site.ssh, "bash -lc " + shlex.quote(command)],
+            response = subprocess.run([*ssh, site.ssh, "bash -lc " + shlex.quote(command)],
                                       capture_output=True, text=True, check=True, timeout=30)
             records = [line.split("\t", 1)[1] for line in response.stdout.splitlines() if line.startswith("MTS_DEPLOYMENT\t")]
             if len(records) != 1:
@@ -168,7 +169,7 @@ def build_servers(site_file, *, host=None, log=print, build_log=None):
     return {"built_sites": built, "skipped_sites": skipped, "errors": errors}
 
 
-def update_managers(site_file, *, log=print, host=None, force=False):
+def update_managers(site_file, *, log=print, host=None, force=False, ssh_for=None):
     """Deploy the installed manager once per SSH destination, then activate profiles."""
     site_file = Path(site_file).resolve()
     sites = load_sites(site_file)
@@ -191,15 +192,17 @@ def update_managers(site_file, *, log=print, host=None, force=False):
             log(result.stdout.rstrip())
         if result.stderr.strip():
             log(result.stderr.rstrip())
+        return result.stdout
     def update_host(item):
         host, profiles = item
+        ssh = connect(host)
         host_label = host.upper()
         updated, skipped, errors = [], [], {}
         versions = {}
         if not force:
             log(f"Checking deployed MTS version on {host_label}")
             try:
-                versions = check_deployment(profiles, expected_deployment)["profiles"]
+                versions = check_deployment(profiles, expected_deployment, ssh=ssh)["profiles"]
             except Exception as error:
                 detail = "Version check failed: " + deployment_error(error)
                 errors.update({site.name: detail for site in profiles})
@@ -221,14 +224,26 @@ def update_managers(site_file, *, log=print, host=None, force=False):
         def changed(site, component):
             return force or versions[site.name].get("identity", {}).get(component) != expected_deployment[component]
         try:
-            run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
+            changed_modules = []
+            run([*ssh, host,
                  "umask 077; mkdir -p -- " + shell_path(directory)])
             if any(not site.manager_directory or changed(site, "scripts") for site in profiles):
-                run(["rsync", "-a", "--delete", "--delete-excluded", "--itemize-changes", "--exclude=__pycache__", "--include=*.py",
-                     "--include=*.json", "--exclude=*", "-e", "ssh -T -o BatchMode=yes -o ConnectTimeout=8",
-                     str(PACKAGE_ROOT / "MTS_Management") + "/", host + ":" + directory + "/MTS_Management/"])
+                output = run(["rsync", "-ac", "--delete", "--itemize-changes", "--exclude=__pycache__",
+                              "--include=*.py", "--include=*.json", "--exclude=*",
+                              "-e", shlex.join(ssh),
+                              str(PACKAGE_ROOT / "MTS_Management") + "/", host + ":" + directory + "/MTS_Management/"])
+                changed_modules = re.findall(r"^(?:[<>ch.]f\S*|\*deleting) +([A-Za-z_][A-Za-z_0-9]*)\.py$",
+                                             output, re.MULTILINE)
+            command = "umask 077; mkdir -p -- " + shell_path(profiles[0].directory)
+            if changed_modules:
+                # Timestamp-based bytecode may still match after a same-size source edit.
+                package = shell_path(directory + "/MTS_Management")
+                caches = [f"{package}/__pycache__/{module}.*.pyc {package}/{module}.pyc"
+                          for module in changed_modules]
+                command = "rm -f -- " + " ".join(caches) + " && " + command
+            run([*ssh, host, command])
             if any(not site.manager_directory or changed(site, "campaigns") for site in profiles):
-                run(["rsync", "-a", "-e", "ssh -T", str(PACKAGE_ROOT / "campaigns") + "/",
+                run(["rsync", "-a", "-e", shlex.join(ssh), str(PACKAGE_ROOT / "campaigns") + "/",
                      host + ":" + directory + "/campaigns/"])
         except Exception as error:
             detail = "Manager transfer failed: " + deployment_error(error)
@@ -243,17 +258,19 @@ def update_managers(site_file, *, log=print, host=None, force=False):
                 errors[site.name] = workspace_results[workspace]
                 continue
             try:
-                run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", site.ssh,
-                     "umask 077; mkdir -p -- " + shell_path(site.directory)])
+                if site.directory != profiles[0].directory:
+                    run([*ssh, site.ssh,
+                         "umask 077; mkdir -p -- " + shell_path(site.directory)])
                 candidate = replace(site, manager_directory=directory)
-                info = call(candidate, "info", timeout=30, log=log)
+                info = call(candidate, "info", timeout=30, log=log, _ssh=ssh)
                 if info["scripts"] != expected:
                     raise ValueError("Deployed manager does not match the local source version")
                 if workspace not in workspace_results:
                     include_source = workspace in source_updates
                     log(f"{site.name.upper()}: " + ("uploading simulator source" if include_source else "simulator source is current; upload skipped"))
                     try:
-                        deploy(candidate, include_source=include_source, local_source=local_source)
+                        deploy(candidate, include_source=include_source, local_source=local_source, log=log,
+                               _ssh=ssh, _info=info)
                     except Exception as error:
                         detail = "Workspace deployment failed: " + deployment_error(error)
                         workspace_results[workspace] = errors[site.name] = detail
@@ -269,7 +286,8 @@ def update_managers(site_file, *, log=print, host=None, force=False):
                 errors[site.name] = "Profile activation failed: " + deployment_error(error)
         return updated, skipped, errors
 
-    with ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+    with (shared_ssh() if ssh_for is None else nullcontext(ssh_for)) as connect, \
+            ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
         for host_updated, host_skipped, host_errors in pool.map(update_host, groups.items()):
             updated.extend(host_updated)
             skipped.extend(host_skipped)

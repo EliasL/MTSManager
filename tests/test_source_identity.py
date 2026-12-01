@@ -30,9 +30,12 @@ class SourceIdentityTests(unittest.TestCase):
             (source / "build").mkdir()
             binary = source / "build/MTS2D"
             binary.write_bytes(b"retained old binary")
+            previous = root / "previous-staging-main.cpp"
+            os.link(source / "src/main.cpp", previous)
             expected = source_identity(staged)
             install_source(source, staged, expected)
             self.assertEqual(source_identity(source), expected)
+            self.assertEqual(previous.read_text(), "old")
             self.assertEqual((source / "src/header.h").stat().st_mtime, 1000)
             self.assertEqual(binary.read_bytes(), b"retained old binary")
             self.assertFalse((source / "src/old.cpp").exists())

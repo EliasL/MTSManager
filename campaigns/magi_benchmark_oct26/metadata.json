@@ -1,5 +1,16 @@
 {
-  "executables": [],
+  "executables": [
+    {
+      "path": "/nfs/homes/elias.lundheim/simulation/MTSManager-benchmark-magi-20261023/executables/bc1f5f188adf74efbffa50bcc0cb02c6b278656af74e6558caa4f942da1a087d/MTS2D",
+      "sha256": "0bd49279d99dd58261d8d46016fe4b1743aef9f10f7a982f9b0372cc94fdea9f",
+      "site": "magi"
+    },
+    {
+      "path": "/Users/eliaslundheim/work/PhD/MTS/MTSManager/executables/bc1f5f188adf74efbffa50bcc0cb02c6b278656af74e6558caa4f942da1a087d/MTS2D",
+      "sha256": "0bd49279d99dd58261d8d46016fe4b1743aef9f10f7a982f9b0372cc94fdea9f",
+      "site": "local"
+    }
+  ],
   "missing_settings": {
     "tangentBackend": "eigen"
   },

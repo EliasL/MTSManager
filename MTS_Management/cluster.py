@@ -1,9 +1,8 @@
 """OpenSSH transport; the same installed package handles work on each host."""
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
-import getpass
 import json
 import os
 import posixpath
@@ -28,7 +27,35 @@ from .journal import Journal
 from .processes import wait_cancellable
 from .provenance import build, install_source, source_files, source_identity, executable_identity
 from .run_records import read_run
-from .runner import PACKAGE_ROOT, RunConflict, attempt_log_tail, find_fresh_conflict, launch, prepare, stop
+from .runner import PACKAGE_ROOT, RunConflict, attempt_log_tail, find_fresh_conflict, launch, prepare, scheduler_jobs, stop
+
+
+SSH_COMMAND = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+
+
+@contextmanager
+def shared_ssh():
+    """Reuse authenticated connections within one check or deployment."""
+    # Keep socket paths short enough for Unix-domain sockets, including on macOS.
+    with tempfile.TemporaryDirectory(prefix="mts-ssh-", dir="/tmp") as directory:
+        sessions = {}
+
+        def ssh_for(host):
+            socket = Path(directory) / digest(host)[:16]
+            command = (*SSH_COMMAND, "-o", "ControlMaster=auto", "-o", f"ControlPath={socket}",
+                       "-o", "ControlPersist=60")
+            return sessions.setdefault(host, (socket, command))[1]
+
+        try:
+            yield ssh_for
+        finally:
+            for host, (socket, command) in sessions.items():
+                if socket.is_socket():
+                    try:
+                        subprocess.run([*command, "-O", "exit", host], capture_output=True, timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        # The idle timeout also closes masters if explicit cleanup fails.
+                        pass
 
 
 @dataclass
@@ -124,18 +151,6 @@ def require_available_output(site, location):
         raise ExpectedError(f"Output for {site.name} is unavailable. Mount its drive or select another local site.")
 
 
-def scheduler_jobs():
-    result = subprocess.run(["squeue", "--noheader", "--user", getpass.getuser(),
-                             "--format=%i|%T|%j|%M|%R"],
-                            capture_output=True, text=True, check=True, timeout=15)
-    rows = []
-    for line in result.stdout.splitlines():
-        job, state, name, elapsed, reason = line.split("|", 4)
-        rows.append(dict(job_id=job.strip(), state=state.strip(), name=name.strip(),
-                         elapsed=elapsed.strip(), reason=reason.strip()))
-    return rows
-
-
 def serve(payload, *, cancel=None, log=None):
     """One request per process. Stdout is reserved for the JSON response."""
     site = Site(**payload["site"])
@@ -164,9 +179,9 @@ def serve(payload, *, cancel=None, log=None):
     if op == "reindex":
         return rebuild_index(p["output_root"])
     if op == "inventory":
-        return inventory(p["output_root"], cancel=cancel, **options)
+        return inventory(p["output_root"], cancel=cancel, slurm=site.mode == "slurm", **options)
     if op == "inventory_refresh":
-        return request_refresh(p["output_root"], **options)
+        return request_refresh(p["output_root"], slurm=site.mode == "slurm", **options)
     if op == "mesh_snapshots":
         from .data import mesh_snapshots, vtu_fields
         folder = Path(options["folder"])
@@ -312,7 +327,7 @@ def serve(payload, *, cancel=None, log=None):
     raise ValueError(f"Unknown remote operation: {op}")
 
 
-def call(site, operation, *, timeout=30, log=None, cancel=None, _program=None, **options):
+def call(site, operation, *, timeout=30, log=None, cancel=None, _program=None, _ssh=None, **options):
     if site.disabled:
         raise ValueError(f"Connection {site.ssh or site.name} is disabled")
     settings = asdict(site)
@@ -344,8 +359,7 @@ def call(site, operation, *, timeout=30, log=None, cancel=None, _program=None, *
     cmd = f"cd {shell_path(site.directory)} && {prefix}{shlex.join(python)}"
     if site.setup:
         cmd = site.setup + "\n" + cmd
-    args = (["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-             site.ssh, "bash -lc " + shlex.quote("set -e\n" + cmd)] if site.ssh else
+    args = ([*(_ssh or SSH_COMMAND), site.ssh, "bash -lc " + shlex.quote("set -e\n" + cmd)] if site.ssh else
             ["bash", "-lc", "set -e\n" + site.setup + "\ncd " + shell_path(site.directory) +
              "\n" + shlex.join([sys.executable, *python[1:]] if _program is not None else
                                  [sys.executable, "-u", "-m", module, "_serve"])])
@@ -528,7 +542,7 @@ def archive_binary(site, job, campaign, state_dir):
     record_executable(campaign, "local", destination / "MTS2D")
 
 
-def deploy(site, *, include_source=False, local_source=None):
+def deploy(site, *, include_source=False, local_source=None, log=None, _ssh=None, _info=None):
     if not site.ssh:
         raise ValueError("deploy requires a remote site")
     if site.management_module != "MTS_Management":
@@ -538,19 +552,22 @@ def deploy(site, *, include_source=False, local_source=None):
         if not local_source:
             raise ValueError("--source is required when uploading MTS2D")
         source_record = source_identity(local_source)
+    ssh = _ssh or ("ssh", "-T")
     directory = site.directory
+    home = None
     if not directory.startswith("/"):
         if not directory.startswith("~/"):
             raise ValueError("Remote directory must be absolute or start with ~/")
         # Resolve HOME using SSH, not the local user's home directory.
-        home = subprocess.check_output(["ssh", "-T", site.ssh, "printenv HOME"],
+        home = subprocess.check_output([*ssh, site.ssh, "printenv HOME"],
                                        stderr=subprocess.PIPE, text=True).strip()
         directory = str(Path(home) / directory[2:])
     if include_source:
         source_path = site.source
         if source_path.startswith("~/"):
-            home = subprocess.check_output(["ssh", "-T", site.ssh, "printenv HOME"],
-                                           stderr=subprocess.PIPE, text=True).strip()
+            if home is None:
+                home = subprocess.check_output([*ssh, site.ssh, "printenv HOME"],
+                                               stderr=subprocess.PIPE, text=True).strip()
             source_path = str(Path(home) / source_path[2:])
         remote_source = Path(source_path)
         if not remote_source.is_absolute():
@@ -559,10 +576,10 @@ def deploy(site, *, include_source=False, local_source=None):
         # Resolve '..' before protecting the shared legacy source directory.
         if str(remote_source).rstrip("/").endswith("/simulation/MTS2D"):
             raise ValueError("Use a dedicated current-source snapshot, not ~/simulation/MTS2D")
-    subprocess.run(["ssh", "-T", site.ssh, "mkdir -p -- " + shlex.quote(directory)],
+    subprocess.run([*ssh, site.ssh, "mkdir -p -- " + shlex.quote(directory)],
                    check=True, capture_output=True, text=True)
     exclude = [".git", ".venv", "__pycache__", "*.egg-info", ".state", "output", "build*", "executables", "sites.toml"]
-    args = ["rsync", "-a", "-e", "ssh -T"]
+    args = ["rsync", "-a", "-e", shlex.join(ssh)]
     for item in exclude:
         args += ["--exclude", item]
     subprocess.run(args + [str(PACKAGE_ROOT) + "/", f"{site.ssh}:{shlex.quote(directory)}/"],
@@ -583,29 +600,30 @@ def deploy(site, *, include_source=False, local_source=None):
     with tempfile.TemporaryDirectory() as temporary:
         config = Path(temporary) / "sites.toml"
         config.write_text(text)
-        subprocess.run(["rsync", "-a", "--ignore-existing", "-e", "ssh -T", str(config),
+        subprocess.run(["rsync", "-a", "--ignore-existing", "-e", shlex.join(ssh), str(config),
                         f"{site.ssh}:{shlex.quote(directory)}/"], check=True, capture_output=True, text=True)
     if include_source:
+        started = time.monotonic()
         staging = remote_source.parent / (".mts-source-upload-" + secrets.token_hex(8))
         target = f"{site.ssh}:{shlex.quote(str(staging))}/"
         local_source = Path(local_source).resolve()
         files = source_files(local_source)
-        ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+        ssh = _ssh or SSH_COMMAND
         remote = [*ssh, site.ssh]
         quoted_staging = shlex.quote(str(staging))
         subprocess.run([*remote, "umask 077; mkdir -p -- " + shlex.quote(str(staging.parent)) +
                         " && mkdir -- " + quoted_staging], check=True, capture_output=True, text=True, timeout=30)
         try:
-            # The fixed relative basis lets rsync reuse unchanged files locally.
+            # Staging is beside the source so unchanged files can share its inodes.
             command = "ln -s -- " + shlex.quote(str(remote_source)) + " " + shlex.quote(str(staging / ".basis"))
             subprocess.run([*remote, command], check=True, capture_output=True, text=True, timeout=30)
             with tempfile.TemporaryDirectory() as temporary:
                 records = Path(temporary)
                 listing = records / "files"
                 listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in files))
-                # Keep file-level reuse while bypassing cross-version delta reconstruction.
-                subprocess.run(["rsync", "-aLc0", "--timeout=120", "-e", shlex.join(ssh),
-                                "--whole-file", "--copy-dest=.basis", f"--files-from={listing}",
+                # Compare file bytes without requiring matching installation timestamps.
+                subprocess.run(["rsync", "-rLc0", "--timeout=120", "-e", shlex.join(ssh),
+                                "--whole-file", "--link-dest=.basis", f"--files-from={listing}",
                                 str(local_source) + "/", target],
                                check=True, capture_output=True, text=True)
                 if source_identity(local_source) != source_record:
@@ -623,9 +641,14 @@ def deploy(site, *, include_source=False, local_source=None):
             except (OSError, subprocess.SubprocessError) as cleanup_error:
                 error.add_note(f"Could not remove incomplete source staging {staging}: {cleanup_error}")
             raise
-        call(site, "install_source", staging=str(staging), expected=source_record, timeout=120)
+        if log:
+            log(f"{site.name.upper()}: Simulator source staged in {time.monotonic() - started:.1f} s")
+        started = time.monotonic()
+        call(site, "install_source", staging=str(staging), expected=source_record, timeout=120, _ssh=_ssh)
+        if log:
+            log(f"{site.name.upper()}: Simulator source verified and installed in {time.monotonic() - started:.1f} s")
     return {"site": site.name, "directory": directory, "source": source_record,
-            "remote": call(site, "info")}
+            "remote": _info if _info is not None else call(site, "info", _ssh=_ssh)}
 
 
 def fetch(site, config_hash, destination, *, kind="macro"):

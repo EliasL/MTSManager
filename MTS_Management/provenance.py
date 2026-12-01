@@ -160,8 +160,15 @@ def install_source(source, staging, expected):
             if destination.is_file() and file_digest(destination) == file_digest(incoming):
                 continue
             destination.parent.mkdir(parents=True, exist_ok=True)
-            # Changed inputs need an installation timestamp to invalidate older objects.
-            shutil.copy(incoming, destination)
+            # Replace the inode so other staged snapshots retain their original bytes.
+            # The new file's installation timestamp invalidates older build objects.
+            fd, temporary = tempfile.mkstemp(prefix=".mts-install-", dir=destination.parent)
+            os.close(fd)
+            try:
+                shutil.copy(incoming, temporary)
+                os.replace(temporary, destination)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
         for name in set(old_files) - new_names:
             (source / name).unlink()
         write_json(source / "SOURCE_FILES.json", new_files)

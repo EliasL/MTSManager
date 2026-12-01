@@ -13,7 +13,10 @@ from .data import duration_seconds, last_macro_row
 from .files import attempt_directories, file_digest, locked, now, read_json, write_json
 from .inventory_cache import invalidate, publish, records
 from .run_records import read_run
-from .runner import process_token, attempt_status
+from .runner import attempt_status, process_token, scheduler_jobs
+
+
+TERMINAL_STATES = {"finished", "failed", "stopped"}
 
 
 def config_metadata_stamp():
@@ -131,7 +134,9 @@ def validate_config_hashes(config_hashes):
 
 
 def inventory(output_root, *, config_hash=None, config_hashes=None, refresh_sizes=False, hard_refresh=False,
-              include_archived=False, cancel=None, report=None):
+              fast_refresh=False, slurm=False, include_archived=False, cancel=None, report=None):
+    if fast_refresh and (hard_refresh or refresh_sizes):
+        raise ValueError("Fast refresh cannot also rebuild the inventory or estimate sizes")
     if config_hashes is not None:
         if config_hash is not None:
             raise ValueError("config_hashes requires a list of full configuration hashes, without config_hash")
@@ -148,8 +153,14 @@ def inventory(output_root, *, config_hash=None, config_hashes=None, refresh_size
     if report:
         report("Waiting for inventory access")
     with locked(root / ".inventory.lock", cancel=cancel):
+        queue = {}
+        if slurm and (fast_refresh or hard_refresh):
+            if report:
+                report("Checking Slurm queue")
+            queue = {job["job_id"]: job for job in scheduler_jobs()}
         rows = _inventory(root, config_hash=config_hash, config_hashes=config_hashes, refresh_sizes=refresh_sizes,
-                          hard_refresh=hard_refresh, cancel=cancel, report=report)
+                          hard_refresh=hard_refresh, fast_refresh=fast_refresh, queue=queue,
+                          cancel=cancel, report=report)
         if include_archived:
             from .archive import archived_runs
             if report:
@@ -159,7 +170,8 @@ def inventory(output_root, *, config_hash=None, config_hashes=None, refresh_size
         return rows
 
 
-def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh, cancel, report):
+def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh, fast_refresh,
+               queue, cancel, report):
     index = read_json(root / ".run-index.json")
     if config_hash and (len(config_hash) < 20 or any(c not in "0123456789abcdef" for c in config_hash)):
         raise ValueError("Use at least the complete 20-character configuration hash")
@@ -170,6 +182,8 @@ def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh,
         requested = set(config_hashes)
         matches = [h for h in index if h in requested]
     cached = records(root, hashes=matches if config_hash or config_hashes is not None else None)
+    metadata = config_metadata_stamp()
+    reusable_states = TERMINAL_STATES if fast_refresh else {"finished"}
     result, updates, revisions = [], [], {}
     for checked, h in enumerate(matches):
         if report:
@@ -179,6 +193,14 @@ def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh,
         folder = root / index[h]
         revision, row = cached.get(h, (0, None))
         revisions[h] = revision
+        reusable = (not hard_refresh and not refresh_sizes and row is not None and row["folder"] == str(folder)
+                    and "run_date" in row and {"runtime_seconds", "remaining_seconds"} <= row["progress"].keys()
+                    and row["status"]["state"] in reusable_states and not row["queued_continuations"]
+                    and row.get("settings_metadata") == metadata
+                    and not any(a["status"].get("scheduler_id") in queue for a in row["attempts"]))
+        if fast_refresh and reusable:
+            result.append(row)
+            continue
         if not folder.exists() and not folder.is_symlink():
             from .archive import ARCHIVE_MARKER, archive_root
             archive = archive_root(root)
@@ -192,11 +214,7 @@ def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh,
             result.append(missing)
             updates.append(missing)
             continue
-        if (not hard_refresh and not refresh_sizes and row is not None and row["folder"] == str(folder)
-                and "run_date" in row
-                and {"runtime_seconds", "remaining_seconds"} <= row["progress"].keys()
-                and row["status"]["state"] == "finished" and not row["queued_continuations"]
-                and row.get("settings_metadata") == config_metadata_stamp()):
+        if reusable:
             result.append(row)
             continue
         config, manifest = read_run(folder)
@@ -204,7 +222,7 @@ def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh,
             raise ValueError(f"Index/config mismatch: {folder}")
         requests = {attempt: read_json(attempt / "request.json") for attempt in attempt_directories(folder / "attempts")}
         attempts = sorted(requests, key=lambda p: requests[p]["created_at"])
-        statuses = {a: attempt_status(a) for a in attempts}
+        statuses = {a: attempt_status(a, request=requests[a], queue=queue) for a in attempts}
         manifest_path = folder / "manifest.json"
         run_date = next((statuses[a]["started_at"] for a in attempts if statuses[a].get("started_at")), None)
         if run_date is None:
@@ -221,7 +239,7 @@ def _inventory(root, *, config_hash, config_hashes, refresh_sizes, hard_refresh,
         if refresh_sizes:
             write_json(cache, estimate_size(folder))
         row = {"config_hash": h, "folder": str(folder), "attempt": str(attempt) if attempt else None,
-                       "settings_metadata": config_metadata_stamp(),
+                       "settings_metadata": metadata,
                        "executable": request.get("executable"), "build": request.get("build"),
                        "manifest_sha256": file_digest(manifest_path), "run_date": run_date,
                        "campaign": request.get("campaign"), "status": status,

@@ -56,11 +56,18 @@ The response state is `started`, `running`, `ready` or `failed`. A ready
 response includes a complete `snapshot` with `revision`, `rows` and
 `updated_at` (Unix seconds). Call again to collect the snapshot after a scan
 starts. A running scan reports its phase and, during run inspection, its
-checked and total run counts. Polling is driven by the caller.
+checked and total run counts. Pass `wait_seconds` to wait on the execution
+host for a ready or failed result before returning scan progress. Set the
+transport timeout above the wait duration to allow time for the response.
 
 Pass `config_hashes` for a campaign selection, and keep each selection's
-revision independently. Pass `hard_refresh=True` to reread finished records
-and rebuild the index for a full-site selection. A failed response includes an
+revision independently. Pass `fast_refresh=True` to refresh active and newly
+indexed runs and reuse eligible terminal records. A Slurm site uses one queue
+query and reconciles jobs that have left the queue with receipts and accounting.
+Pass a new `request_id` for each explicit fast refresh to require a scan for
+that request. Reuse the ID while waiting or retrying transport.
+Pass `hard_refresh=True` to reread terminal records and rebuild the index for
+a full-site selection. A failed response includes an
 error and a revision identifying the failed attempt. Pass that revision as
 `known_failure` to request a retry. `minimum_scan_start` optionally limits
 collection to snapshots whose scan began at or after a Unix timestamp.

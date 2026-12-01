@@ -388,13 +388,59 @@ print("finished",flush=True)
                          next(r for r in before if r["config_hash"] == second.config_hash))
         self.assertEqual(inventory(self.output, config_hashes=[], hard_refresh=True), [])
 
+    def test_fast_slurm_refresh_keeps_completed_rows_and_reconciles_queue_changes(self):
+        complete, running, queued = (Config(seed=seed) for seed in (1, 2, 3))
+        existing, active, pending = (self.prepare(config) for config in (complete, running, queued))
+        for attempt in (existing, active, pending):
+            request = attempt / "request.json"
+            write_json(request, read_json(request) | {"command": [str(self.exe)]})
+        (existing / "exitcode").write_text("0\n")
+        write_json(active / "status.json", {"state": "queued", "scheduler_id": "42"})
+        write_json(pending / "status.json", {"state": "queued", "scheduler_id": "43"})
+        (active.parents[1] / "macroData.csv").write_text("load,value\n0,1\n0.25,2\n")
+        queue = "42|RUNNING|active|0:10|node\n43|PENDING|pending|0:00|Priority\n"
+        accounting = {}
+
+        def slurm(args, **kwargs):
+            output = queue if args[0] == "squeue" else accounting[args[args.index("-j") + 1]]
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        site = Site(name="fixture", directory=str(self.root), output_root=str(self.output), mode="slurm")
+        payload = {"site": asdict(site), "operation": "inventory", "options": {"fast_refresh": True}}
+        with patch("MTS_Management.runner.subprocess.run", side_effect=slurm):
+            first = {row["config_hash"]: row for row in serve(payload)}
+            self.assertEqual(first[complete.config_hash]["status"]["state"], "finished")
+            self.assertEqual(first[running.config_hash]["status"]["state"], "running")
+            self.assertEqual(first[running.config_hash]["progress"]["load"], .25)
+            self.assertEqual(first[queued.config_hash]["status"]["state"], "queued")
+            self.assertFalse(first[queued.config_hash]["status"].get("scheduler_hold"))
+
+            shutil.rmtree(existing.parents[1])
+            queue = "43|PENDING|pending|0:00|(JobHeldUser)\n"
+            accounting["42"] = "42|COMPLETED\n"
+            (active.parents[1] / "macroData.csv").write_text("load,value\n0,1\n1,2\n")
+            updated = {row["config_hash"]: row for row in serve(payload)}
+            self.assertEqual(updated[complete.config_hash], first[complete.config_hash])
+            self.assertEqual(updated[running.config_hash]["status"]["state"], "finished")
+            self.assertEqual(updated[running.config_hash]["progress"]["load"], 1.)
+            self.assertEqual(updated[queued.config_hash]["status"]["state"], "queued")
+            self.assertTrue(updated[queued.config_hash]["status"]["scheduler_hold"])
+
+            # Full refresh checks previously completed folders for deletion.
+            queue = "43|RUNNING|pending|0:01|node\n"
+            full = serve(payload | {"options": {"hard_refresh": True}})
+            self.assertEqual(next(row for row in full if row["config_hash"] == complete.config_hash)["status"]["state"],
+                             "missing")
+            self.assertEqual(next(row for row in full if row["config_hash"] == queued.config_hash)["status"]["state"],
+                             "running")
+
     def test_inventory_refresh_survives_request_exit_and_publishes_complete_selection(self):
         first, second = Config(seed=1), Config(seed=2)
         folder = self.prepare(first).parents[1]
         self.prepare(second)
         site = Site(name="fixture", directory=str(self.root), output_root=str(self.output))
         request = {"site": asdict(site), "operation": "inventory_refresh",
-                   "options": {"config_hashes": [first.config_hash]}}
+                   "options": {"config_hashes": [first.config_hash], "fast_refresh": True}}
         with locked(self.output / ".inventory.lock"):
             response = subprocess.run([sys.executable, "-m", "MTS_Management", "_serve"],
                                       input=json.dumps(request), text=True, capture_output=True,
@@ -403,16 +449,13 @@ print("finished",flush=True)
             running = serve(request)
             self.assertEqual(running["state"], "running")
             self.assertNotIn("snapshot", running)
+            still_running = serve(request | {"options": request["options"] | {"wait_seconds": .1}})
+            self.assertEqual(still_running["state"], "running")
             other_scope = serve(request | {"options": {}})
             self.assertFalse(other_scope["same_scope"])
 
-        def wait_for_scan(payload):
-            deadline = time.monotonic() + 5
-            while (result := serve(payload))["state"] == "running" and time.monotonic() < deadline:
-                time.sleep(.02)
-            return result
-
-        response = wait_for_scan(request)
+        wait = request["options"] | {"wait_seconds": 5}
+        response = serve(request | {"options": wait})
         self.assertEqual(response["state"], "ready", response)
         snapshot = response["snapshot"]
         self.assertEqual([row["config_hash"] for row in snapshot["rows"]], [first.config_hash])
@@ -421,7 +464,7 @@ print("finished",flush=True)
         (folder / "config.conf").write_text("invalid configuration")
         caught_up = request | {"options": request["options"] | {"known_revision": snapshot["revision"]}}
         self.assertEqual(serve(caught_up)["state"], "started")
-        failure = wait_for_scan(caught_up)
+        failure = serve(caught_up | {"options": wait | {"known_revision": snapshot["revision"]}})
         self.assertEqual(failure["state"], "failed", failure)
         self.assertEqual(serve(request), response)
 
@@ -439,6 +482,27 @@ print("finished",flush=True)
                 inventory(self.output, config_hash=Config().config_hash, hard_refresh=True)
         self.assertEqual(cached_inventory(self.output)["rows"], [])
         self.assertEqual(inventory(self.output)[0]["status"]["state"], "prepared")
+
+    def test_explicit_fast_refresh_reads_after_click_and_preserves_full_snapshot(self):
+        config = Config(seed=1)
+        folder = self.prepare(config).parents[1]
+        macro = folder / "macroData.csv"
+        macro.write_text("load,value\n0,1\n0.25,2\n")
+        site = Site(name="fixture", directory=str(self.root), output_root=str(self.output))
+        request = {"site": asdict(site), "operation": "inventory_refresh"}
+        full = request | {"options": {"hard_refresh": True, "wait_seconds": 5}}
+        original = serve(full)
+        self.assertEqual(original["state"], "ready")
+
+        fast = {"fast_refresh": True, "wait_seconds": 5}
+        first = serve(request | {"options": fast | {"request_id": "first-click"}})
+        self.assertEqual(first["snapshot"]["rows"][0]["progress"]["load"], .25)
+        macro.write_text("load,value\n0,1\n0.5,2\n")
+        second = request | {"options": fast | {"request_id": "second-click"}}
+        fresh = serve(second)
+        self.assertEqual(fresh["snapshot"]["rows"][0]["progress"]["load"], .5)
+        self.assertEqual(serve(second), fresh)
+        self.assertEqual(serve(full), original)
 
     def test_site_build_setting_and_cache_override(self):
         from MTS_Management.errors import ExpectedError

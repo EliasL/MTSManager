@@ -1,6 +1,7 @@
 """A single execution path for foreground, detached and Slurm simulations."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import getpass
 import os
 from pathlib import Path
 import shlex
@@ -79,11 +80,28 @@ def failure_status(attempt, status, **fields):
     return status | fields | {"state": "failed", "failure_reason": reason}
 
 
-def attempt_status(attempt):
+def scheduler_jobs():
+    result = subprocess.run(["squeue", "--noheader", "--user", getpass.getuser(),
+                             "--format=%i|%T|%j|%M|%R"],
+                            capture_output=True, text=True, check=True, timeout=15)
+    rows = []
+    for line in result.stdout.splitlines():
+        job, state, name, elapsed, reason = line.split("|", 4)
+        rows.append(dict(job_id=job.strip(), state=state.strip(), name=name.strip(),
+                         elapsed=elapsed.strip(), reason=reason.strip().removeprefix("(").removesuffix(")")))
+    return rows
+
+
+def attempt_status(attempt, *, request=None, queue=None):
     """Read both historical worker records and direct process/scheduler evidence."""
     attempt = Path(attempt)
     status = read_json(attempt / "status.json")
-    request = read_json(attempt / "request.json")
+    if request is None:
+        request = read_json(attempt / "request.json")
+    job = (queue or {}).get(status.get("scheduler_id"))
+    if job and (job["state"] == "REQUEUE_HOLD" or
+                (job["state"] == "PENDING" and job["reason"] in {"JobHeldUser", "JobHeldAdmin", "JobHoldMaxRequeue"})):
+        status = status | {"scheduler_hold": True}
     if not request.get("command"):
         return failure_status(attempt, status) if status["state"] == "failed" else status
     exitfile = attempt / "exitcode"
@@ -92,20 +110,16 @@ def attempt_status(attempt):
         code = int(receipt)
         return (failure_status(attempt, status, returncode=code) if code else
                 status | {"state": "finished", "returncode": code})
-    if status.get("scheduler_id"):
-        result = subprocess.run(["sacct", "-X", "-n", "-P", "-j", status["scheduler_id"],
-                                 "--format=JobIDRaw,State,ExitCode"], capture_output=True, text=True, check=True)
-        for line in result.stdout.splitlines():
-            fields = line.split("|")
-            if fields[0] == status["scheduler_id"]:
-                state = fields[1].split()[0].rstrip("+")
-                mapped = {"COMPLETED": "finished", "RUNNING": "running", "PENDING": "queued",
-                          "CANCELLED": "stopped", "TIMEOUT": "stopped", "PREEMPTED": "stopped",
-                          "COMPLETING": "running", "CONFIGURING": "queued", "SUSPENDED": "running",
-                          "REQUEUED": "queued"}
-                if state in SCHEDULER_TERMINAL and state not in mapped:
-                    return failure_status(attempt, status, scheduler_state=state)
-                return status | {"state": mapped.get(state, "unknown"), "scheduler_state": state}
+    if job_id := status.get("scheduler_id"):
+        state = job["state"] if job else scheduler_state(job_id)
+        if state:
+            mapped = {"COMPLETED": "finished", "RUNNING": "running", "PENDING": "queued",
+                      "CANCELLED": "stopped", "TIMEOUT": "stopped", "PREEMPTED": "stopped",
+                      "COMPLETING": "running", "CONFIGURING": "queued", "SUSPENDED": "running",
+                      "REQUEUED": "queued", "REQUEUE_HOLD": "queued"}
+            if state in SCHEDULER_TERMINAL and state not in mapped:
+                return failure_status(attempt, status, scheduler_state=state)
+            return status | {"state": mapped.get(state, "unknown"), "scheduler_state": state}
     elif status.get("launcher_pid"):
         token = status.get("launcher_token")
         alive = bool(token) and process_token(status["launcher_pid"]) == token
