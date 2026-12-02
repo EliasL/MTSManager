@@ -136,3 +136,9 @@ recorded configuration. `saved_campaign_entries(path)` reads a recorded
 campaign for analysis. Use `Config.read` and `campaign_entries` for
 submission. See the [simulation process](../docs/TheSimulationProcess.md) for
 checkpoint recovery and run records.
+
+For retrieval, `fetch_many(..., report_progress=callback)` calls
+`callback(phase, count, total)`. The phases are `inventory` (requested runs),
+`transfer` (macro CSVs received out of selected runs) and `verify` (verified
+runs out of selected runs). Unchanged or absent macro files do not count as
+transferred. Use the returned paths or retrieval receipt to confirm completion.

@@ -7,9 +7,11 @@ import signal
 import subprocess
 
 
-def wait_cancellable(process, cancel, *, output_reader=None):
+def wait_cancellable(process, cancel, *, output_reader=None, poll=None):
     """Wait for a process started with start_new_session=True and stop its group on abort."""
-    while not cancel.is_set():
+    while cancel is None or not cancel.is_set():
+        if poll is not None:
+            poll()
         try:
             return process.wait(timeout=.2)
         except subprocess.TimeoutExpired:

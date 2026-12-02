@@ -655,13 +655,59 @@ def fetch(site, config_hash, destination, *, kind="macro"):
     return fetch_many(site, [config_hash], destination, kind=kind)[0]
 
 
+def _transfer_runs(command, cancel, report_progress, total):
+    if report_progress is None and cancel is None:
+        subprocess.run(command, check=True)
+        return
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("Operation aborted.")
+    if report_progress is None:
+        with subprocess.Popen(command, start_new_session=True) as process:
+            if code := wait_cancellable(process, cancel):
+                raise subprocess.CalledProcessError(code, command)
+        return
+
+    # %b delays the filename until the transfer finishes. --progress flushes
+    # output during the batch, including with the rsync shipped on macOS.
+    command = [command[0], "--progress", "--out-format=MTS-FILE:%b %n", *command[1:]]
+    with tempfile.TemporaryFile() as output:
+        count = offset = 0
+        last_report = time.monotonic()
+        report_progress("transfer", count, total)
+
+        def report(*, final=False):
+            nonlocal count, offset, last_report
+            now = time.monotonic()
+            if not final and now - last_report < 1:
+                return
+            received = 0
+            while block := os.pread(output.fileno(), 65536, offset):
+                complete, newline, _ = block.rpartition(b"\n")
+                if not newline:
+                    break
+                offset += len(complete) + 1
+                received += sum(line.startswith(b"MTS-FILE:") and line.endswith(b"/macroData.csv")
+                                for line in complete.splitlines())
+            if received:
+                count += received
+                report_progress("transfer", count, total)
+            last_report = now
+
+        with subprocess.Popen(command, stdout=output, start_new_session=True) as process:
+            code = wait_cancellable(process, cancel, poll=report)
+            report(final=True)
+            if code:
+                raise subprocess.CalledProcessError(code, command)
+
+
 def fetch_many(site, config_hashes, destination, *, kind="macro", completed_only=False,
                expected_manifests=None, retain_binaries=True, mesh_frames=None, cancel=None,
-               inventory_timeout=30, receipt_path=None, force_transfer=False):
+               inventory_timeout=30, receipt_path=None, force_transfer=False, report_progress=None):
     """Validate one inventory, then transfer selected runs in one rsync call.
 
     completed_only skips absent/not-yet-terminated campaign members explicitly.
     A receipt records this retrieval; simulation identities are never rewritten.
+    report_progress receives phase, count and total. Transfer counts macro CSVs.
     """
     if kind not in {"macro", "full"}:
         raise ValueError("Fetch kind must be macro or full")
@@ -676,6 +722,8 @@ def fetch_many(site, config_hashes, destination, *, kind="macro", completed_only
         raise ValueError("Provide distinct configuration hashes of 20–64 hex characters")
     if not hashes:
         return []
+    if report_progress is not None:
+        report_progress("inventory", 0, len(hashes))
     options = {"config_hashes": hashes} if all(len(h) == 64 for h in hashes) else {}
     available = call(site, "inventory", timeout=inventory_timeout, cancel=cancel, **options)
     selected = {}
@@ -738,15 +786,13 @@ def fetch_many(site, config_hashes, destination, *, kind="macro", completed_only
         transfer_options = ["--ignore-times"] if force_transfer else []
         command = ["rsync", "-ar", "-e", "ssh -T", "--files-from=" + str(listing),
                    *transfer_options, *filters, origin, str(destination) + "/"]
-        if cancel is None:
-            subprocess.run(command, check=True)
-        else:
-            if cancel.is_set():
-                raise CancelledError("Operation aborted.")
-            with subprocess.Popen(command, start_new_session=True) as process:
-                if code := wait_cancellable(process, cancel):
-                    raise subprocess.CalledProcessError(code, command)
-    for row in rows:
+        _transfer_runs(command, cancel, report_progress, len(rows))
+    last_report = time.monotonic()
+    if report_progress is not None:
+        report_progress("verify", 0, len(rows))
+    for checked, row in enumerate(rows, 1):
+        if cancel is not None and cancel.is_set():
+            raise CancelledError("Operation aborted.")
         if retain_binaries and site.ssh and row.get("executable") and row.get("build"):
             archive_binary(site, row, row.get("campaign"), PACKAGE_ROOT / ".state")
         target = destination / Path(row["folder"]).name
@@ -759,6 +805,9 @@ def fetch_many(site, config_hashes, destination, *, kind="macro", completed_only
             verify_mesh(target, config)
         if row.get("termination") is None:
             (target / "termination.json").unlink(missing_ok=True)
+        if report_progress is not None and (checked == len(rows) or time.monotonic() - last_report >= 1):
+            report_progress("verify", checked, len(rows))
+            last_report = time.monotonic()
     write_json(receipt_path or destination / "snapshot.json", dict(fetched_at=now(), site=site.name,
                source_root=str(root), kind=kind if mesh_frames is None else "mesh", runs=[dict(config_hash=r["config_hash"],
                manifest_sha256=r["manifest_sha256"]) for r in rows]))
